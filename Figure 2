@@ -1,0 +1,240 @@
+# ====== 0) Packages ======
+packages <- c("tidyverse","readxl","janitor","forcats","scales")
+suppressPackageStartupMessages(invisible(lapply(packages, require, character.only = TRUE)))
+
+# ====== 1) Helper functions ======
+
+# (1a) Order comparisons by "strength of evidence" = number of distinct studies contributing
+order_by_strength <- function(df) {
+  df %>%
+    distinct(comparison, study_id) %>%
+    count(comparison, name = "n_studies") %>%
+    arrange(desc(n_studies)) %>%
+    pull(comparison)
+}
+
+# (1b) Clean ROBINS-E to a consistent factor and aesthetics
+robins_levels <- c("Low","Some concerns","High","Very high")
+robins_pal    <- c("Low" = "#2ca02c", "Some concerns"="#ff7f0e",
+                   "High"="#d62728", "Very high"="#8c564b")
+
+# (1c) A generic forest-plotter for one comparison (e.g., Black vs White)
+make_forest <- function(effects_df,
+                        comparison_name,
+                        outcome_filter = c("All","IS","ICH","SAH"),
+                        save_basename = "figure_forest") {
+
+  d <- effects_df %>%
+    filter(comparison == comparison_name,
+           subtype %in% outcome_filter) %>%
+    mutate(study_label = fct_reorder(study_label, irr)) %>%
+    arrange(irr)
+
+  p <- ggplot(d, aes(x = irr, y = study_label)) +
+    geom_vline(xintercept = 1, linetype = 2, linewidth = 0.4) +
+    geom_errorbarh(aes(xmin = lcl, xmax = ucl, color = robins_overall), height = 0) +
+    geom_point(aes(color = robins_overall), size = 2) +
+    facet_wrap(~subtype, nrow = 1, scales = "free_y") +
+    scale_x_log10(breaks = c(0.5,0.67,1,1.5,2,3),
+                  labels = label_number(accuracy = 0.01)) +
+    scale_color_manual(values = robins_pal, drop = FALSE) +
+    labs(x = "Effect (IRR or HR, log scale)", y = NULL,
+         color = "ROBINS-E",
+         title = paste0("Forest plot: ", comparison_name),
+         subtitle = "Points are study estimates (IRRs or HRs); lines are 95% CIs") +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom",
+          panel.grid.minor = element_blank())
+
+  ggsave(paste0(save_basename, "_", gsub("\\W+","_",comparison_name), ".pdf"),
+         p, width = 10, height = 4.2)
+  ggsave(paste0(save_basename, "_", gsub("\\W+","_",comparison_name), ".png"),
+         p, width = 10, height = 4.2, dpi = 300)
+  p
+}
+
+# (1d) A heatmap of IRR/HR by comparison × subtype (ordered by strength)
+make_heatmap <- function(effects_df,
+                         save_basename = "figure_heatmap") {
+
+  # one row per comparison×subtype: pick most recent / preferred estimate if multiples exist
+  d <- effects_df %>%
+    arrange(desc(year_mid)) %>%                   # keep latest
+    group_by(comparison, subtype) %>%
+    slice_head(n = 1) %>%
+    ungroup()
+
+  # order comparisons by number of contributing studies
+  ord <- order_by_strength(effects_df)
+  d <- d %>% mutate(comparison = factor(comparison, levels = ord),
+                    subtype = factor(subtype, levels = c("All","IS","ICH","SAH")))
+
+  p <- ggplot(d, aes(x = subtype, y = comparison, fill = log(irr))) +
+    geom_tile(color = "white") +
+    geom_text(aes(label = sprintf("%.2f", irr)), size = 3, fontface = "bold", color = "white") +
+    scale_fill_gradient2(low = "#2166ac", mid = "#f7f7f7", high = "#b2182b",
+                         midpoint = 0, limits = c(log(0.5), log(3)),
+                         name = "log(IRR/HR)") +
+    labs(x = "Stroke subtype", y = NULL,
+         title = "Incidence inequality heatmap by comparison and subtype",
+         subtitle = "Numbers are point estimates (IRR or HR); color shows log-scale effect") +
+    theme_minimal(base_size = 12) +
+    theme(panel.grid = element_blank(),
+          axis.text.y = element_text(hjust = 0))
+  ggsave(paste0(save_basename, ".pdf"), p, width = 7.5, height = max(4, 0.4*length(ord)+1))
+  ggsave(paste0(save_basename, ".png"), p, width = 7.5, height = max(4, 0.4*length(ord)+1), dpi = 300)
+  p
+}
+
+## =========================
+## Black vs White incidence – multi-panel forest plots
+## =========================
+
+## 1) Packages
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(forcats)
+  library(scales)
+})
+
+# Install (only if needed)
+if (!requireNamespace("showtext", quietly = TRUE)) install.packages("showtext")
+if (!requireNamespace("sysfonts", quietly = TRUE)) install.packages("sysfonts")
+
+library(showtext)
+library(sysfonts)
+
+# Add a Unicode-capable font; Noto Sans covers lots of glyphs
+font_add_google("Noto Sans", "noto")  # needs internet once; if blocked, see offline fallback below
+showtext_auto()                       # turn on showtext device-wide
+
+packages <- c("tidyverse","readxl","janitor","forcats","scales","showtext","sysfonts")
+suppressPackageStartupMessages(invisible(lapply(packages, require, character.only = TRUE)))
+
+## 2) Data (entering the estimates exactly as agreed)
+## Columns:
+## panel: "All stroke", "Ischaemic (IS)", "PICH", "SAH"
+## study: short name
+## setting: concise descriptor for figure labels
+## period: study period shown on plot
+## measure: HR / IRR / RR (displayed as "RR" on common axis)
+## adj: brief adjustment note
+## design: "Registry/Surveillance", "Cohort", "Administrative"
+## rr, lcl, ucl: point estimate and 95% CI
+## calc: TRUE if derived from published rates (†)
+## note: optional note (e.g., approximate CI source)
+
+# ====== 1) Data ======
+df <- tribble(
+  ~panel,           ~study,          ~setting,                                            ~period,         ~measure, ~adj,              ~design,                 ~rr,   ~lcl,  ~ucl,  ~calc, ~note,
+  # Panel A – All stroke
+  "All stroke",     "GCNKSS",        "US, 5-county pop-based registry",                   "2015",          "IRR",    "Age/sex-std",     "Registry/Surveillance", 1.77,  1.58,  1.96,  TRUE,  "Derived from rates",
+  "All stroke",     "ARIC",          "US, 4-community cohort w/ active surveillance",     "1987–2017",     "HR",     "Multivariable",    "Cohort",                1.85,  1.65,  2.06,  TRUE,  "Derived from rates",
+  "All stroke",     "NOMAS",         "US, Northern Manhattan cohort",                     "1993–2019",     "HR",     "Full (SES+RFs)",   "Cohort",                1.33,  0.99,  1.79,  TRUE,  "Derived from rates",
+  "All stroke",     "CARDIA (men)",  "US, young-adult cohort (landmark ≥40y)",            "1985–2020",     "HR",     "PS-matched",       "Cohort",                5.00,  1.45, 17.30,  FALSE, NA,
+  "All stroke",     "CARDIA (women)","US, young-adult cohort (landmark ≥40y)",            "1985–2020",     "HR",     "PS-matched",       "Cohort",                2.80,  1.01,  7.77,  FALSE, NA,
+  "All stroke",     "WHI (women)",   "US, national cohort",                               "1993–2020",     "HR",     "Fully adjusted",   "Cohort",                1.03,  0.86,  1.23,  FALSE, NA,
+
+  # Panel B – Ischaemic stroke (IS)
+  "Ischaemic (IS)", "GCNKSS",        "US, pop-based registry",                            "2015",          "IRR",    "Age/sex-std",     "Registry/Surveillance", 1.74,  1.55,  1.95,  TRUE,  "Derived from rates",
+  "Ischaemic (IS)", "REGARDS",       "US, national cohort",                               "2003–2016",     "HR",     "Multivariable",    "Cohort",                1.60,  1.30,  2.00,  TRUE,  "Derived from rates",
+  "Ischaemic (IS)", "SLSR",          "UK, pop-based register",                            "2012–2015",     "IRR",    "Age-std",          "Registry/Surveillance", 1.67,  1.36,  2.04,  TRUE,  "Derived from rates",
+  "Ischaemic (IS)", "NOMAS",         "US, cohort",                                        "1993–2019",     "HR",     "Full (SES+RFs)",   "Cohort",                1.25,  0.92,  1.72,  TRUE,  "Derived from rates",
+
+  # Panel C – Primary intracerebral haemorrhage (PICH / ICH)
+  "PICH",           "GCNKSS",        "US, pop-based registry",                            "2015",          "IRR",    "Age/sex-std",     "Registry/Surveillance", 2.54,  2.02,  3.20,  TRUE,  "Derived from rates",
+  "PICH",           "NOMAS",         "US, cohort",                                        "1993–2019",     "HR",     "Full (SES+RFs)",   "Cohort",                1.93,  0.66,  6.53,  TRUE,  "Derived from rates",
+  "PICH",           "SLSR",          "UK, pop-based register",                            "1995–2018",     "RR",     "Age-std",          "Registry/Surveillance", 0.83,  0.60,  1.16,  TRUE,  "Derived from rates",
+
+  # Panel D – Subarachnoid haemorrhage (SAH)
+  "SAH",            "HCUP-SID",      "US, admin claims (NY+FL)",                          "2007–2017",     "RR",     "Age/sex-std",      "Administrative",         1.55,  1.50,  1.60,  TRUE,  "Derived from rates",
+  "SAH",            "SLSR",          "UK, pop-based register",                            "1995–2018",     "RR",     "Age-std",          "Registry/Surveillance", 1.80,  1.10,  2.90,  TRUE,  "Derived from rates",
+  "SAH",            "GCNKSS",        "US, pop-based registry",                            "2015",          "IRR",    "Age/sex-std",      "Registry/Surveillance", 1.44,  0.84,  2.50,  TRUE,  "Derived from rates"
+)
+
+
+# ====== 2) Labels & ordering ======
+df <- df %>%
+  mutate(
+    study_label  = if_else(calc, paste0(study, " *"), study),  # ASCII-safe dagger
+    rr_lab       = sprintf("%.2f (%.2f–%.2f)", rr, lcl, ucl),
+    design = factor(design, levels = c("Registry/Surveillance","Cohort","Administrative")),
+    panel  = factor(panel, levels = c("All stroke","Ischaemic (IS)","PICH","SAH"))
+  )
+
+extract_end_year <- function(x){
+  y <- stringr::str_extract(x, "(19|20)\\d{2}(?=\\D*$)")
+  suppressWarnings(as.numeric(y))
+}
+
+df <- df %>%
+  mutate(period_end = extract_end_year(period),
+         design_rank = as.integer(design),
+         sort_key = paste0(design_rank, "_", sprintf("%04d", 9999 - if_else(is.na(period_end), 0, period_end)), "_", study_label)) %>%
+  group_by(panel) %>%
+  arrange(sort_key, .by_group = TRUE) %>%
+  ungroup() %>%
+  group_by(panel) %>%
+  mutate(y_order = forcats::fct_rev(forcats::fct_inorder(study_label))) %>%
+  ungroup()
+
+# ====== 3) Precision sizing from CI ======
+df <- df %>%
+  mutate(
+    se_log = (log(ucl) - log(lcl)) / (2*1.96),
+    inv_se = 1 / se_log
+  )
+med_inv_se <- median(df$inv_se[is.finite(df$inv_se)], na.rm = TRUE)
+df <- df %>%
+  mutate(inv_se = if_else(is.finite(inv_se), inv_se, med_inv_se),
+         pt_size = scales::rescale(inv_se, to = c(2.2, 5.0)))
+
+# ====== 4) Aesthetics ======
+shape_vals <- c("Registry/Surveillance" = 16,  # solid circle
+                "Cohort"                 = 15,  # solid square
+                "Administrative"         = 17)  # solid triangle
+
+col_vals <- c("Registry/Surveillance" = "#2C7BB6",
+              "Cohort"                 = "#7B3294",
+              "Administrative"         = "#D7191C")
+
+# ====== 5) Plot ======
+p <- ggplot(df, aes(x = rr, y = y_order, shape = design, color = design)) +
+  geom_vline(xintercept = 1, linetype = 2, linewidth = 0.5, color = "grey40") +
+  geom_errorbarh(aes(xmin = lcl, xmax = ucl), height = 0.18, linewidth = 0.7, alpha = 0.85) +
+  geom_point(aes(size = pt_size), stroke = 0.2) +
+  scale_x_log10(breaks = c(0.5, 0.75, 1, 1.33, 1.5, 2, 3, 5),
+                labels = scales::label_number(accuracy = 0.01)) +
+  scale_shape_manual(values = shape_vals) +
+  scale_color_manual(values = col_vals) +
+  scale_size_identity() +
+  facet_wrap(~ panel, scales = "free_y", ncol = 2) +
+  labs(
+    x = "Black vs White relative rate (RR on log scale)",
+    y = NULL,
+    title = "Black vs White differences in stroke incidence",
+    subtitle = "Panels: All stroke; Ischaemic (IS); Primary intracerebral haemorrhage (PICH); Subarachnoid haemorrhage (SAH)",
+    caption = paste0(
+      "Markers: circle=Registry/Surveillance, square=Cohort, triangle=Administrative. ",
+      "RR denotes HR/IRR/RR on a common axis. Point size ~ precision (1/SE[log RR]). ",
+      "* Estimate derived from published age-/sex-standardised rates via log method."
+    )
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    text = element_text(family = "noto"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold"),
+    plot.caption = element_text(size = 9, color = "grey30")
+  )
+
+print(p)
+
+ggsave("black_white_incidence_forest.png", p, width = 10, height = 8, dpi = 300)
+ggsave("black_white_incidence_forest.pdf",  p, width = 10, height = 8)
